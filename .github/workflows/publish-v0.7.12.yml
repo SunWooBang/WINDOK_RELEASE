@@ -1,0 +1,93 @@
+name: Publish WinDok 0.7.12 at 2027-01-01 00:00 KST
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-v0.7.12.yml']
+  workflow_dispatch:
+  schedule:
+    # UTC. Start early to absorb runner delays. Later runs recover missed starts.
+    - cron: '37,52 14 31 12 *'
+    - cron: '0,11,41 15 31 12 *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-windok-0-7-12
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == 'SunWooBang/WINDOK_RELEASE' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Verify the signed package and publish only on the scheduled date
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import json
+          import os
+          import subprocess
+          import time
+          from datetime import datetime
+
+          target = datetime.fromisoformat('2027-01-01T00:00:00+09:00').timestamp()
+          scheduled = os.environ['GITHUB_EVENT_NAME'] == 'schedule'
+          if scheduled and not target - 1800 <= time.time() < target + 86400:
+              print('Outside the one-time release window. No changes.')
+              raise SystemExit(0)
+
+          def api(ref, patch=None):
+              cmd = ['gh', 'api', 'repos/SunWooBang/WINDOK_RELEASE/releases/' + ref]
+              if patch is not None:
+                  cmd += ['--method', 'PATCH', '--input', '-']
+              result = subprocess.run(cmd, input=json.dumps(patch) if patch else None,
+                                      capture_output=True, text=True, timeout=30)
+              if result.returncode:
+                  raise SystemExit(result.stderr)
+              return json.loads(result.stdout)
+
+          def verify():
+              draft = api('503230616')
+              if draft['tag_name'] != 'v0.7.12' or draft['prerelease']:
+                  raise SystemExit('Unexpected tag or prerelease')
+              if not draft['draft']:
+                  print('Already published. No changes.')
+                  raise SystemExit(0)
+              expected = {
+                  'WinDok-0.7.12-x64.msi': 'sha256:8e7dd31cb3b455eae47278a9e89b9e1307cbd55c1a9a08e56f8194c29a2dd4fc',
+                  'WinDok-0.7.12-x64.msi.sig': 'sha256:19f7d606e48d0c96ad12b23ed4bd6505c268cfac9887c64405c32ee18ddbfab6',
+              }
+              assets = draft['assets']
+              if len(assets) != 2 or {a['name']: a['digest'] for a in assets if a['state'] == 'uploaded'} != expected:
+                  raise SystemExit('Installer or signature changed')
+              if api('latest')['tag_name'] != 'v0.7.11':
+                  raise SystemExit('Latest version changed. Refusing to overwrite it.')
+              print('Verified v0.7.12 draft, both SHA-256 digests and latest v0.7.11.', flush=True)
+
+          verify()
+          if not scheduled:
+              print('Validation only. No release published.')
+              raise SystemExit(0)
+
+          if time.time() < target:
+              time.sleep(max(0, target - time.time() - 8))
+              verify()
+          while time.time() < target:
+              time.sleep(max(0, target - time.time()))
+          if time.time() >= target + 86400:
+              raise SystemExit('Release window closed')
+          published = api('503230616', {'draft': False, 'prerelease': False, 'make_latest': 'true'})
+          if published['draft'] or published['tag_name'] != 'v0.7.12':
+              raise SystemExit('Unexpected publication response')
+          print('Published:', published['html_url'], published['published_at'])
+          for attempt in range(6):
+              if api('latest')['id'] == 503230616:
+                  print('Confirmed latest release.')
+                  break
+              time.sleep(5)
+          else:
+              raise SystemExit('Latest release verification failed')
